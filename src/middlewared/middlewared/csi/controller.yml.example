@@ -1,0 +1,29 @@
+schemaVersion: 1
+
+# The presence of this file enables the embedded CSI controller. Production
+# uses the default listener unix:/var/run/middlewared-csi.sock, which nginx
+# routes /csi.v1. to.
+#
+# For development only, the listener can be overridden:
+# server:
+#   listen: 127.0.0.1:50051
+
+configuration:
+  nfs:
+    server: truenas.example.com
+    allowedhosts: []
+    allowednetworks:
+      - 10.0.0.0/8
+  iscsi:
+    portal: truenas.example.com:3260
+    portalid: 1
+    volblocksize: 16K
+    disableReportBlockSize: false
+  configurations:
+    default:
+      dataset: tank/csi
+      deletePolicy: delete
+      sparse: false
+    retained:
+      dataset: tank/csi-retained
+      deletePolicy: retain
