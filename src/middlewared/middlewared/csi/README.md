@@ -114,6 +114,10 @@ cannot, so use the Go proxy for them.
 
 ## Regenerating the stubs
 
+The vendored `csi.proto` is copied verbatim from
+`container-storage-interface/spec` tag `v1.13.0`.  The same file is used by
+the Go driver in `truenas-csi/pkg/csi/csi.proto`.
+
 The generated files live in `proto/` and are committed.  Regenerate them with
 `grpcio-tools==1.84.0` (the compiler bundled with that release generates
 protobuf 7.35.1 stubs):

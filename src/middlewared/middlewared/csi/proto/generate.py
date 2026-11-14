@@ -9,9 +9,10 @@ The compiler bundled with grpcio-tools 1.84.0 generates the protobuf stubs
 with ``Protobuf Python Version: 7.35.1``.  The runtime therefore needs
 ``grpcio>=1.84.0`` and ``protobuf>=7.35.1``.
 
-Install those versions into a virtualenv and run this script.  The generated
-``csi_pb2_grpc.py`` import is rewritten to a package-relative import so the
-stubs can live inside ``middlewared.csi.proto``.
+Install those versions into a virtualenv and run this script.  The vendored
+``csi.proto`` is from ``container-storage-interface/spec`` tag ``v1.13.0``.
+The generated ``csi_pb2_grpc.py`` import is rewritten to a package-relative
+import so the stubs can live inside ``middlewared.csi.proto``.
 """
 
 import pathlib
