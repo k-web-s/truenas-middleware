@@ -44,5 +44,9 @@ class InvalidVolumeID(NotFound):
     """The volume id is not syntactically valid."""
 
 
+class InvalidSnapshotID(NotFound):
+    """The snapshot id is not syntactically valid."""
+
+
 class UnsafeVolumeID(InvalidArgument):
     """The volume id references a dataset outside the configured roots."""

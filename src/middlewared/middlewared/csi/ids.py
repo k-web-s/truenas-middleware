@@ -9,12 +9,13 @@ import hashlib
 import json
 import re
 
-from .errors import InvalidArgument, InvalidVolumeID
+from .errors import InvalidArgument, InvalidSnapshotID, InvalidVolumeID
 
 
 ZBASE32_ALPHABET = 'ybndrfg8ejkmcpqxot1uwisza345h769'
 
 _UNSAFE_DATASET_RE = re.compile(r'[\x00-\x20\x7f@#]')
+_MANAGED_SNAPSHOT_RE = re.compile(rf'^[{ZBASE32_ALPHABET}]{{32}}$')
 
 
 def zbase32_encode(data: bytes) -> str:
@@ -64,6 +65,39 @@ def split_volume_id(volume_id_value: str) -> str:
         raise InvalidVolumeID(f'Invalid VolumeId received: {volume_id_value}')
 
     return dataset
+
+
+def split_volume_id_prefix(volume_id_value: str) -> str:
+    prefix, separator, dataset = volume_id_value.partition(':')
+    if not separator or not prefix or not dataset:
+        raise InvalidVolumeID(f'Invalid VolumeId received: {volume_id_value}')
+    return prefix
+
+
+def snapshot_id(prefix: str, dataset: str, name: str) -> str:
+    return f'{volume_id(prefix, dataset)}@{name}'
+
+
+def split_snapshot_id(snapshot_id_value: str):
+    """Return ``(prefix, dataset, snapshot name)`` for a snapshot id."""
+    if not snapshot_id_value:
+        raise InvalidArgument('No SnapshotId specified')
+
+    prefix, separator, rest = snapshot_id_value.partition(':')
+    dataset, at, name = rest.rpartition('@')
+    if (
+        not separator or not prefix or not dataset or not at or not name
+    ):
+        raise InvalidSnapshotID(
+            f'Invalid SnapshotId received: {snapshot_id_value}'
+        )
+
+    return prefix, dataset, name
+
+
+def is_managed_snapshot_name(name: str) -> bool:
+    """Whether ``name`` has the exact generated CSI snapshot format."""
+    return bool(isinstance(name, str) and _MANAGED_SNAPSHOT_RE.fullmatch(name))
 
 
 def is_safe_dataset_path(dataset: str) -> bool:

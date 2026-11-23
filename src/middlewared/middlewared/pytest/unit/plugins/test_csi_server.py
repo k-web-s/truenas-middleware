@@ -66,7 +66,7 @@ def test_unix_socket_lifecycle(tmp_path, monkeypatch):
                 metadata=metadata(),
             )
             assert [cap.rpc.type for cap in capabilities.capabilities] == [
-                1, 9, 13,
+                1, 5, 9, 13,
             ]
 
         await server.stop()

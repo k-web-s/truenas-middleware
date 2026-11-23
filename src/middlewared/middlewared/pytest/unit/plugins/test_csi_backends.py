@@ -15,7 +15,8 @@ import pytest
 from middlewared.csi.backend.dataset import DatasetBackend
 from middlewared.csi.backend.iscsi import ISCSIBackend
 from middlewared.csi.backend.nfs import NFSBackend
-from middlewared.csi.errors import Unavailable
+from middlewared.csi.backend.snapshot import SnapshotBackend
+from middlewared.csi.errors import FailedPrecondition, Unavailable
 
 
 def run(coro):
@@ -45,6 +46,7 @@ class FakeDatasets:
         self.deleted = []
         self.filters = None
         self.options = None
+        self.delete_error = None
 
     def query(self, filters, options):
         self.filters = filters
@@ -63,6 +65,8 @@ class FakeDatasets:
         return {'id': dataset}
 
     async def do_delete(self, dataset, options):
+        if self.delete_error is not None:
+            raise self.delete_error
         self.deleted.append((dataset, dict(options)))
         return {'id': dataset}
 
@@ -85,6 +89,8 @@ def test_dataset_get_requests_properties(monkeypatch):
         'comments': {'value': 'pvc-1', 'rawvalue': 'pvc-1'},
         'volsize': {'parsed': 1024, 'value': '1024'},
         'refquota': {'parsed': 0, 'value': 'none'},
+        'origin': {'value': 'tank/csi/source@snap'},
+        'used': {'parsed': 512, 'value': '512'},
     })
     install_pool(monkeypatch, datasets)
 
@@ -93,13 +99,15 @@ def test_dataset_get_requests_properties(monkeypatch):
     assert datasets.filters == [['id', '=', 'tank/csi/x']]
     assert datasets.options['get'] is True
     assert set(datasets.options['extra']['properties']) == {
-        'comments', 'volsize', 'refquota',
+        'comments', 'volsize', 'refquota', 'origin', 'used',
     }
     assert info.id == 'tank/csi/x'
     assert info.type == 'VOLUME'
     assert info.comments == 'pvc-1'
     assert info.volsize == 1024
     assert info.refquota == 0
+    assert info.origin == 'tank/csi/source@snap'
+    assert info.used == 512
 
 
 def test_dataset_get_missing(monkeypatch):
@@ -165,6 +173,160 @@ def test_dataset_update_and_delete(monkeypatch):
 
     assert datasets.updated == [('tank/csi/x', {'volsize': 2 << 30})]
     assert datasets.deleted == [('tank/csi/x', {'recursive': True, 'force': False})]
+
+
+def test_dataset_delete_dependent_clones(monkeypatch):
+    datasets = FakeDatasets()
+    datasets.delete_error = Exception('snapshot has dependent clones')
+    install_pool(monkeypatch, datasets)
+
+    with pytest.raises(FailedPrecondition, match='dependent clones'):
+        run(DatasetBackend().delete('tank/csi/x'))
+
+
+# ---------------------------------------------------------------------------
+# Snapshots
+
+
+class FakeSnapshots:
+    def __init__(self, row=None):
+        self.row = row
+        self.created = []
+        self.deleted = []
+        self.cloned = []
+        self.filters = None
+        self.options = None
+        self.delete_error = None
+        self.clone_error = None
+        self.clone_result = True
+
+    def query(self, filters, options):
+        self.filters = filters
+        self.options = options
+        if self.row is None:
+            from middlewared.service_exception import MatchNotFound
+            raise MatchNotFound()
+        return self.row
+
+    def do_create(self, data):
+        self.created.append(dict(data))
+        return {
+            'name': f'{data["dataset"]}@{data["name"]}',
+            'properties': {
+                'creation': {'parsed': 1700000000},
+                'referenced': {'parsed': 123},
+            },
+        }
+
+    def do_delete(self, snapshot, options):
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.deleted.append((snapshot, dict(options)))
+
+    def clone(self, data):
+        if self.clone_error is not None:
+            raise self.clone_error
+        self.cloned.append(dict(data))
+        return self.clone_result
+
+
+def install_zfs(monkeypatch, instance):
+    monkeypatch.setitem(
+        sys.modules,
+        'middlewared.plugins.zfs',
+        fake_module('middlewared.plugins.zfs', ZFSSnapshot=service(instance)),
+    )
+
+
+def test_snapshot_get(monkeypatch):
+    snapshots = FakeSnapshots({
+        'name': 'tank/csi/x@snap',
+        'properties': {
+            'creation': {'parsed': 1700000000},
+            'referenced': {'parsed': 123},
+        },
+    })
+    install_zfs(monkeypatch, snapshots)
+
+    info = run(SnapshotBackend().get('tank/csi/x', 'snap'))
+
+    assert snapshots.filters == [['id', '=', 'tank/csi/x@snap']]
+    assert snapshots.options['get'] is True
+    assert info.id == 'tank/csi/x@snap'
+    assert info.dataset == 'tank/csi/x'
+    assert info.name == 'snap'
+    assert info.creation == 1700000000
+    assert info.referenced == 123
+
+
+def test_snapshot_get_missing(monkeypatch):
+    install_zfs(monkeypatch, FakeSnapshots())
+
+    assert run(SnapshotBackend().get('tank/csi/x', 'snap')) is None
+
+
+def test_snapshot_create_payload(monkeypatch):
+    snapshots = FakeSnapshots()
+    install_zfs(monkeypatch, snapshots)
+
+    info = run(SnapshotBackend().create('tank/csi/x', 'snap'))
+
+    assert snapshots.created == [{
+        'dataset': 'tank/csi/x',
+        'name': 'snap',
+        'recursive': False,
+        'vmware_sync': False,
+        'properties': {},
+    }]
+    assert info.creation == 1700000000
+    assert info.referenced == 123
+
+
+def test_snapshot_delete_payload(monkeypatch):
+    snapshots = FakeSnapshots()
+    install_zfs(monkeypatch, snapshots)
+
+    run(SnapshotBackend().delete('tank/csi/x', 'snap'))
+
+    assert snapshots.deleted == [('tank/csi/x@snap', {'defer': False})]
+
+
+def test_snapshot_delete_is_idempotent_on_missing(monkeypatch):
+    snapshots = FakeSnapshots()
+    snapshots.delete_error = Exception('snapshot does not exist')
+    install_zfs(monkeypatch, snapshots)
+
+    assert run(SnapshotBackend().delete('tank/csi/x', 'snap')) is False
+
+
+def test_snapshot_delete_dependent_clones(monkeypatch):
+    snapshots = FakeSnapshots()
+    snapshots.delete_error = Exception('snapshot has dependent clones')
+    install_zfs(monkeypatch, snapshots)
+
+    with pytest.raises(FailedPrecondition, match='dependent clones'):
+        run(SnapshotBackend().delete('tank/csi/x', 'snap'))
+
+
+def test_snapshot_clone_payload(monkeypatch):
+    snapshots = FakeSnapshots()
+    install_zfs(monkeypatch, snapshots)
+
+    run(SnapshotBackend().clone('tank/csi/x', 'snap', 'tank/csi/y'))
+
+    assert snapshots.cloned == [{
+        'snapshot': 'tank/csi/x@snap',
+        'dataset_dst': 'tank/csi/y',
+    }]
+
+
+def test_snapshot_clone_failure(monkeypatch):
+    snapshots = FakeSnapshots()
+    snapshots.clone_result = False
+    install_zfs(monkeypatch, snapshots)
+
+    with pytest.raises(Unavailable, match='failed cloning'):
+        run(SnapshotBackend().clone('tank/csi/x', 'snap', 'tank/csi/y'))
 
 
 # ---------------------------------------------------------------------------

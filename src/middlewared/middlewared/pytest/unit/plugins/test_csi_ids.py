@@ -2,13 +2,20 @@ import base64
 
 import pytest
 
-from middlewared.csi.errors import InvalidArgument, InvalidVolumeID
+from middlewared.csi.errors import (
+    InvalidArgument,
+    InvalidSnapshotID,
+    InvalidVolumeID,
+)
 from middlewared.csi.ids import (
     dataset_from_req_name,
     dataset_is_under_root,
     decode_volume_context,
     encode_volume_context,
+    is_managed_snapshot_name,
     is_safe_dataset_path,
+    snapshot_id,
+    split_snapshot_id,
     split_volume_id,
     volume_id,
     zbase32_encode,
@@ -48,6 +55,32 @@ def test_split_volume_id_invalid(value):
     error = InvalidArgument if value == '' else InvalidVolumeID
     with pytest.raises(error):
         split_volume_id(value)
+
+
+def test_snapshot_id_roundtrip():
+    value = snapshot_id('default', 'tank/csi/abc', 'a' * 32)
+    assert value == f'default:tank/csi/abc@{"a" * 32}'
+    assert split_snapshot_id(value) == (
+        'default', 'tank/csi/abc', 'a' * 32,
+    )
+
+
+@pytest.mark.parametrize('value', ['', 'no-colon', 'nas:', 'nas:tank/csi/x'])
+def test_split_snapshot_id_invalid(value):
+    error = InvalidArgument if value == '' else InvalidSnapshotID
+    with pytest.raises(error):
+        split_snapshot_id(value)
+
+
+@pytest.mark.parametrize('name,managed', [
+    ('ybndrfg8ejkmcpqxot1uwisza345h769', True),
+    ('0' * 32, False),
+    ('ybndrfg8ejkmcpqxot1uwisza345h76', False),
+    ('ybndrfg8ejkmcpqxot1uwisza345h7690', False),
+    ('manual', False),
+])
+def test_is_managed_snapshot_name(name, managed):
+    assert is_managed_snapshot_name(name) is managed
 
 
 @pytest.mark.parametrize('dataset,safe', [

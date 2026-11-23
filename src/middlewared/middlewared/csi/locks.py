@@ -1,7 +1,7 @@
 """Per-volume locks for mutating controller operations."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 
 class VolumeLocks:
@@ -24,3 +24,11 @@ class VolumeLocks:
             entry[1] -= 1
             if entry[1] == 0:
                 self._entries.pop(key, None)
+
+    @asynccontextmanager
+    async def acquire_many(self, keys):
+        """Acquire several locks in a stable order to avoid deadlocks."""
+        async with AsyncExitStack() as stack:
+            for key in sorted({key for key in keys if key}):
+                await stack.enter_async_context(self.acquire(key))
+            yield

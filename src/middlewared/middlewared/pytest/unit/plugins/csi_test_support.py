@@ -11,6 +11,7 @@ from middlewared.csi.model import (
     ISCSITarget,
     ISCSITargetGroup,
     NFSShare,
+    SnapshotInfo,
 )
 
 
@@ -56,6 +57,7 @@ class FakeDatasetBackend:
         self.created = []
         self.updated = []
         self.deleted = []
+        self.delete_error = None
 
     async def get(self, dataset):
         return self.datasets.get(dataset)
@@ -72,6 +74,8 @@ class FakeDatasetBackend:
             comments=kwargs['comments'],
             volsize=kwargs.get('volsize'),
             refquota=kwargs.get('refquota'),
+            origin=kwargs.get('origin'),
+            used=kwargs.get('used'),
         )
         self.datasets[name] = info
         return info
@@ -80,13 +84,15 @@ class FakeDatasetBackend:
         self.updated.append((dataset, dict(data)))
         current = self.datasets[dataset]
         fields = {}
-        for key in ('comments', 'volsize', 'refquota'):
+        for key in ('comments', 'volsize', 'refquota', 'origin', 'used'):
             if key in data:
                 fields[key] = data[key]
         self.datasets[dataset] = dataclasses.replace(current, **fields)
         return self.datasets[dataset]
 
     async def delete(self, dataset, recursive=True):
+        if self.delete_error is not None:
+            raise self.delete_error
         self.deleted.append((dataset, recursive))
         self.datasets.pop(dataset, None)
 
@@ -241,8 +247,62 @@ class FakeISCSIBackend:
         return {'target': target_id, 'extent': extent_id, 'lunid': lunid}
 
 
+class FakeSnapshotBackend:
+    def __init__(self, datasets):
+        self.datasets = datasets
+        self.snapshots = {}
+        self.created = []
+        self.deleted = []
+        self.cloned = []
+        self.creation_time = 1700000000
+        self.delete_error = None
+        self.clone_error = None
+
+    async def get(self, dataset, name):
+        return self.snapshots.get((dataset, name))
+
+    async def create(self, dataset, name):
+        self.created.append((dataset, name))
+        if (dataset, name) in self.snapshots:
+            raise Unavailable('snapshot already exists')
+
+        snapshot = SnapshotInfo(
+            id=f'{dataset}@{name}',
+            dataset=dataset,
+            name=name,
+            creation=self.creation_time,
+        )
+        self.snapshots[(dataset, name)] = snapshot
+        return snapshot
+
+    async def delete(self, dataset, name):
+        self.deleted.append((dataset, name))
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.snapshots.pop((dataset, name), None)
+        return True
+
+    async def clone(self, dataset, name, dataset_dst):
+        self.cloned.append((dataset, name, dataset_dst))
+        if self.clone_error is not None:
+            raise self.clone_error
+
+        source = self.datasets.datasets[dataset]
+        self.datasets.datasets[dataset_dst] = DatasetInfo(
+            id=dataset_dst,
+            type=source.type,
+            comments=source.comments,
+            volsize=source.volsize,
+            refquota=source.refquota,
+            origin=f'{dataset}@{name}',
+            used=source.used,
+        )
+        return True
+
+
 class FakeBackend:
     def __init__(self):
         self.dataset = FakeDatasetBackend()
         self.nfs = FakeNFSBackend()
         self.iscsi = FakeISCSIBackend()
+        self.snapshot = FakeSnapshotBackend(self.dataset)

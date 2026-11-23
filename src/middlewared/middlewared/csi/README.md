@@ -10,6 +10,7 @@ The port keeps the Go driver's on-disk layout:
 
 - driver name `truenas-csi.dravanet.net`
 - volume ids `<prefix>:<dataset>` (the prefix is a historical NAS label)
+- snapshot ids `<prefix>:<dataset>@<z-base-32(sha1(snapshot-name))>`
 - dataset names `<root>/<z-base-32(sha1(request-name))>`
 - base64 volume contexts under the `b64` key
 - the same StorageClass selector parameters
@@ -80,6 +81,31 @@ authorization: Bearer <id>-<secret>
 nginx passes this header through to the embedded controller.  The Go
 `truenas-csi` proxy reads the key from the NAS `apikey` setting and adds the
 metadata to every controller call.
+
+## Snapshots
+
+The controller advertises `CREATE_DELETE_SNAPSHOT`.  `CreateSnapshot` takes
+a local ZFS snapshot of a volume and returns an id in the form
+`<prefix>:<dataset>@<snapshot-name>`.  The snapshot name is the same
+32-character SHA1/z-base-32 value used for datasets, so a CSI request name
+always maps to the same snapshot.
+
+`DeleteSnapshot` only deletes snapshots whose names have that generated
+format.  Malformed ids and missing snapshots are treated as already deleted,
+which is required for CSI idempotency.  Manually created snapshots are left
+untouched.  If a snapshot has dependent clones, deletion fails with
+`FAILED_PRECONDITION`.
+
+`CreateVolume` supports `volume_content_source.snapshot` and restores by
+cloning the ZFS snapshot.  The target volume must be in the same ZFS pool as
+the snapshot, the requested capacity must not be smaller than the source
+volume/snapshot size, and the resulting volume is a dependent clone until it
+is deleted.  Deleting a source volume or snapshot while a clone exists also
+fails with `FAILED_PRECONDITION`.  Creating a volume from another volume
+(`CLONE_VOLUME`) is not advertised or supported.
+
+`ListSnapshots` and `GetSnapshot` are not implemented and their capabilities
+are not advertised.
 
 ## Middleware methods
 

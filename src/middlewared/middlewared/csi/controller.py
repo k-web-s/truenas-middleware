@@ -9,14 +9,17 @@ import asyncio
 import base64
 import logging
 import os
+import time
 from datetime import datetime, timezone
 
 from .errors import (
     AlreadyExists,
     Internal,
     InvalidArgument,
+    InvalidSnapshotID,
     InvalidVolumeID,
     NotFound,
+    OutOfRange,
     Unavailable,
     UnsafeVolumeID,
 )
@@ -25,7 +28,11 @@ from .ids import (
     dataset_is_under_root,
     dataset_target_name,
     encode_volume_context,
+    is_managed_snapshot_name,
+    snapshot_id as build_snapshot_id,
+    split_snapshot_id,
     split_volume_id,
+    split_volume_id_prefix,
     volume_id,
 )
 from .model import (
@@ -37,6 +44,7 @@ from .model import (
     NAS_SELECTOR,
     CapacityRange,
     ExpandResult,
+    SnapshotResult,
     ValidationResult,
     VolumeResult,
 )
@@ -65,6 +73,28 @@ def _volume_kind(capabilities):
 
 def _capacity_bytes(capacity_range):
     return capacity_range.limit_bytes or capacity_range.required_bytes
+
+
+def _filesystem_quota(capacity_range):
+    refreservation = capacity_range.required_bytes
+    refquota = capacity_range.limit_bytes
+    if refreservation == 0:
+        refreservation = refquota
+    elif refquota == 0:
+        refquota = refreservation
+    return refquota, refreservation
+
+
+def _dataset_capacity(info):
+    if info.type == 'VOLUME':
+        return info.volsize or 0
+    if info.type == 'FILESYSTEM':
+        return info.refquota or info.used or 0
+    return 0
+
+
+def _snapshot_size(info, snapshot):
+    return max(_dataset_capacity(info), snapshot.referenced or 0)
 
 
 def _generate_secret():
@@ -114,6 +144,22 @@ class Controller:
 
         return configuration, dataset
 
+    def _resolve_snapshot_id(self, snapshot_id_value):
+        prefix, dataset, name = split_snapshot_id(snapshot_id_value)
+
+        configuration = self.config.configuration.configuration_for_dataset(
+            dataset
+        )
+        if configuration is None or not dataset_is_under_root(
+            dataset, configuration.dataset
+        ):
+            raise UnsafeVolumeID(
+                f'SnapshotId {snapshot_id_value} is outside the configured '
+                'dataset roots'
+            )
+
+        return prefix, dataset, name
+
     async def _volume_info(self, volume_id_value):
         configuration, dataset = self._resolve_volume_id(volume_id_value)
         info = await self.backend.dataset.get(dataset)
@@ -146,11 +192,6 @@ class Controller:
         if not volume and not filesystem:
             raise InvalidArgument('Invalid VolumeCapabilities requested')
 
-        capacity_range = request.capacity_range or CapacityRange(
-            DEFAULT_CAPACITY, DEFAULT_CAPACITY,
-        )
-        capacity_bytes = _capacity_bytes(capacity_range)
-
         dataset = (
             f'{configuration.dataset}/'
             f'{dataset_from_req_name(request.name)}'
@@ -165,6 +206,21 @@ class Controller:
             raise Unavailable(
                 f'cannot provision nfs share for {request.name!r}'
             )
+
+        if request.volume_content_source is not None:
+            return await self._create_volume_from_snapshot(
+                request=request,
+                configuration=configuration,
+                volume=volume,
+                filesystem=filesystem,
+                dataset=dataset,
+                volume_prefix=volume_prefix,
+            )
+
+        capacity_range = request.capacity_range or CapacityRange(
+            DEFAULT_CAPACITY, DEFAULT_CAPACITY,
+        )
+        capacity_bytes = _capacity_bytes(capacity_range)
 
         async with self.locks.acquire(dataset):
             await self._ensure_dataset(
@@ -207,13 +263,7 @@ class Controller:
                     volblocksize=configuration.iscsi.volblocksize,
                 )
             else:
-                refreservation = capacity_range.required_bytes
-                refquota = capacity_range.limit_bytes
-                if refreservation == 0:
-                    refreservation = refquota
-                elif refquota == 0:
-                    refquota = refreservation
-
+                refquota, refreservation = _filesystem_quota(capacity_range)
                 await self.backend.dataset.create(
                     name=dataset,
                     kind='FILESYSTEM',
@@ -250,6 +300,179 @@ class Controller:
                     f'capacity requirements changed for existing volume '
                     f'{request_name!r}'
                 )
+
+    async def _create_volume_from_snapshot(self, *, request, configuration,
+                                           volume, filesystem, dataset,
+                                           volume_prefix):
+        source = request.volume_content_source
+        if source.kind != 'snapshot':
+            raise InvalidArgument(
+                'creating a volume from another volume is not supported'
+            )
+
+        _, source_dataset, source_name = self._resolve_snapshot_id(source.id)
+        if not is_managed_snapshot_name(source_name):
+            raise InvalidArgument(
+                'source snapshot is not managed by this controller'
+            )
+
+        source_pool = source_dataset.split('/', 1)[0]
+        target_pool = dataset.split('/', 1)[0]
+        if source_pool != target_pool:
+            raise InvalidArgument(
+                'source snapshot and target volume must be in the same pool'
+            )
+
+        async with self.locks.acquire_many((source_dataset, dataset)):
+            source_info = await self.backend.dataset.get(source_dataset)
+            if source_info is None:
+                raise NotFound('Source volume does not exist')
+
+            source_snapshot = await self.backend.snapshot.get(
+                source_dataset, source_name,
+            )
+            if source_snapshot is None:
+                raise NotFound('Snapshot does not exist')
+
+            if source_info.type == 'VOLUME' and not volume:
+                raise InvalidArgument(
+                    'cannot restore a block volume as a filesystem volume'
+                )
+            if source_info.type == 'FILESYSTEM' and volume:
+                raise InvalidArgument(
+                    'cannot restore a filesystem volume as a block volume'
+                )
+            if source_info.type not in ('VOLUME', 'FILESYSTEM'):
+                raise InvalidArgument(
+                    f'Invalid source volume type: {source_info.type}'
+                )
+
+            source_size = _snapshot_size(source_info, source_snapshot)
+            if source_size <= 0:
+                source_size = DEFAULT_CAPACITY
+
+            capacity_range = request.capacity_range or CapacityRange(
+                source_size, source_size,
+            )
+            capacity_bytes = _capacity_bytes(capacity_range)
+            if capacity_bytes <= 0:
+                capacity_range = CapacityRange(source_size, source_size)
+                capacity_bytes = source_size
+            if capacity_bytes < source_size:
+                raise OutOfRange(
+                    f'requested capacity {capacity_bytes} is smaller than '
+                    f'source snapshot size {source_size}'
+                )
+
+            info = await self.backend.dataset.get(dataset)
+            if info is None:
+                try:
+                    await self.backend.snapshot.clone(
+                        source_dataset, source_name, dataset,
+                    )
+                except Unavailable:
+                    info = await self.backend.dataset.get(dataset)
+                    if info is None:
+                        raise
+                    self._validate_restored_target(
+                        info=info,
+                        request_name=request.name,
+                        source_dataset=source_dataset,
+                        source_name=source_name,
+                        volume=volume,
+                        capacity_bytes=capacity_bytes,
+                    )
+                else:
+                    await self._update_restored_dataset(
+                        dataset=dataset,
+                        request_name=request.name,
+                        configuration=configuration,
+                        volume=volume,
+                        capacity_range=capacity_range,
+                        capacity_bytes=capacity_bytes,
+                    )
+            else:
+                self._validate_restored_target(
+                    info=info,
+                    request_name=request.name,
+                    source_dataset=source_dataset,
+                    source_name=source_name,
+                    volume=volume,
+                    capacity_bytes=capacity_bytes,
+                )
+
+            if filesystem and not volume:
+                await self._set_filesystem_permissions(dataset)
+
+            if volume:
+                context = await self._create_iscsi_volume(
+                    configuration, request.name, dataset,
+                )
+            else:
+                context = await self._create_nfs_volume(
+                    configuration, request.name, dataset,
+                )
+
+        return VolumeResult(
+            capacity_bytes=capacity_bytes,
+            volume_id=volume_id(volume_prefix, dataset),
+            volume_context={'b64': encode_volume_context(context)},
+        )
+
+    def _validate_restored_target(self, *, info, request_name, source_dataset,
+                                  source_name, volume, capacity_bytes):
+        if info.comments != request_name:
+            raise Unavailable(
+                f'dataset for {request_name!r} exists with different '
+                'comment, perhaps hash collision?'
+            )
+
+        expected_origin = f'{source_dataset}@{source_name}'
+        if info.origin != expected_origin:
+            raise AlreadyExists(
+                f'dataset for {request_name!r} exists but was not cloned '
+                f'from snapshot {expected_origin!r}'
+            )
+
+        if info.type == 'VOLUME':
+            if not volume:
+                raise AlreadyExists(
+                    'existing volume has different capabilities'
+                )
+            if info.volsize != capacity_bytes:
+                raise AlreadyExists(
+                    f'capacity requirements changed for existing volume '
+                    f'{request_name!r}'
+                )
+        elif info.type == 'FILESYSTEM':
+            if volume:
+                raise AlreadyExists(
+                    'existing volume has different capabilities'
+                )
+            if info.refquota != capacity_bytes:
+                raise AlreadyExists(
+                    f'capacity requirements changed for existing volume '
+                    f'{request_name!r}'
+                )
+        else:
+            raise InvalidArgument(
+                f'Received invalid response from NAS: {info.type}'
+            )
+
+    async def _update_restored_dataset(self, *, dataset, request_name,
+                                       configuration, volume, capacity_range,
+                                       capacity_bytes):
+        update = {'comments': request_name}
+        if volume:
+            update['volsize'] = capacity_bytes
+        else:
+            refquota, refreservation = _filesystem_quota(capacity_range)
+            update['refquota'] = refquota
+            update['refreservation'] = (
+                0 if configuration.sparse else refreservation
+            )
+
+        await self.backend.dataset.update(dataset, update)
 
     async def _set_filesystem_permissions(self, dataset):
         path = f'/mnt/{dataset}'
@@ -452,6 +675,79 @@ class Controller:
             )
 
     # ------------------------------------------------------------------
+    # Snapshots
+
+    def _snapshot_result(self, prefix, info, snapshot):
+        return SnapshotResult(
+            size_bytes=_snapshot_size(info, snapshot),
+            snapshot_id=build_snapshot_id(
+                prefix, snapshot.dataset, snapshot.name,
+            ),
+            source_volume_id=volume_id(prefix, info.id),
+            creation_time=snapshot.creation or int(time.time()),
+            ready_to_use=True,
+        )
+
+    async def create_snapshot(self, request):
+        if not request.source_volume_id:
+            raise InvalidArgument('No SourceVolumeId specified')
+        if not request.name:
+            raise InvalidArgument('No name specified')
+
+        prefix = split_volume_id_prefix(request.source_volume_id)
+        _, dataset = self._resolve_volume_id(request.source_volume_id)
+        name = dataset_from_req_name(request.name)
+
+        async with self.locks.acquire(dataset):
+            info = await self.backend.dataset.get(dataset)
+            if info is None:
+                raise NotFound('Volume does not exist')
+
+            snapshot = await self.backend.snapshot.get(dataset, name)
+            if snapshot is None:
+                try:
+                    snapshot = await self.backend.snapshot.create(
+                        dataset, name,
+                    )
+                except Unavailable:
+                    snapshot = await self.backend.snapshot.get(dataset, name)
+                    if snapshot is None:
+                        raise
+
+            return self._snapshot_result(prefix, info, snapshot)
+
+    async def delete_snapshot(self, request):
+        if not request.snapshot_id:
+            return
+
+        try:
+            _, dataset, name = split_snapshot_id(request.snapshot_id)
+        except InvalidSnapshotID:
+            # CSI deletes are idempotent.  Malformed ids are already gone.
+            return
+
+        if not is_managed_snapshot_name(name):
+            # Never delete snapshots that were not created by this controller.
+            return
+
+        configuration = self.config.configuration.configuration_for_dataset(
+            dataset
+        )
+        if configuration is None or not dataset_is_under_root(
+            dataset, configuration.dataset
+        ):
+            raise UnsafeVolumeID(
+                f'SnapshotId {request.snapshot_id} is outside the configured '
+                'dataset roots'
+            )
+
+        async with self.locks.acquire(dataset):
+            snapshot = await self.backend.snapshot.get(dataset, name)
+            if snapshot is None:
+                return
+            await self.backend.snapshot.delete(dataset, name)
+
+    # ------------------------------------------------------------------
     # ValidateVolumeCapabilities
 
     async def validate_volume_capabilities(self, request):
@@ -533,5 +829,6 @@ class Controller:
     # ControllerGetCapabilities
 
     def controller_capabilities(self):
-        # CREATE_DELETE_VOLUME, EXPAND_VOLUME, SINGLE_NODE_MULTI_WRITER
-        return (1, 9, 13)
+        # CREATE_DELETE_VOLUME, CREATE_DELETE_SNAPSHOT,
+        # EXPAND_VOLUME, SINGLE_NODE_MULTI_WRITER
+        return (1, 5, 9, 13)

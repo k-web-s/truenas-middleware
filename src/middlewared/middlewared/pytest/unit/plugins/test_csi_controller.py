@@ -6,15 +6,18 @@ from middlewared.csi import controller as controller_module
 from middlewared.csi.controller import Controller
 from middlewared.csi.errors import (
     AlreadyExists,
+    FailedPrecondition,
     InvalidArgument,
     InvalidVolumeID,
     NotFound,
+    OutOfRange,
     Unavailable,
     UnsafeVolumeID,
 )
 from middlewared.csi.ids import (
     dataset_from_req_name,
     decode_volume_context,
+    snapshot_id,
 )
 from middlewared.csi.locks import VolumeLocks
 from middlewared.csi.model import (
@@ -23,10 +26,14 @@ from middlewared.csi.model import (
     AccessMode,
     CapacityRange,
     ControllerExpandVolumeRequest,
+    CreateSnapshotRequest,
     CreateVolumeRequest,
+    DeleteSnapshotRequest,
     DeleteVolumeRequest,
+    SnapshotInfo,
     ValidateVolumeCapabilitiesRequest,
     VolumeCapability,
+    VolumeContentSource,
 )
 
 from csi_test_support import FakeBackend, make_config
@@ -58,7 +65,7 @@ def build_controller(config=None, backend=None):
 
 
 def create_request(name='pvc-1', capabilities=(MOUNT_SINGLE,), capacity=GIB,
-                   parameters=None):
+                   parameters=None, volume_content_source=None):
     capacity_range = None
     if capacity is not None:
         capacity_range = CapacityRange(capacity, capacity)
@@ -67,11 +74,32 @@ def create_request(name='pvc-1', capabilities=(MOUNT_SINGLE,), capacity=GIB,
         capacity_range=capacity_range,
         volume_capabilities=tuple(capabilities),
         parameters=dict(parameters or {}),
+        volume_content_source=volume_content_source,
     )
 
 
 def expected_dataset(root='tank/csi', name='pvc-1'):
     return f'{root}/{dataset_from_req_name(name)}'
+
+
+def create_snapshot_request(source_volume_id, name):
+    return CreateSnapshotRequest(
+        source_volume_id=source_volume_id,
+        name=name,
+    )
+
+
+def seed_snapshot(backend, dataset, name, creation=1700000000,
+                  referenced=0):
+    snapshot = SnapshotInfo(
+        id=f'{dataset}@{name}',
+        dataset=dataset,
+        name=name,
+        creation=creation,
+        referenced=referenced,
+    )
+    backend.snapshot.snapshots[(dataset, name)] = snapshot
+    return snapshot
 
 
 def test_create_filesystem_volume(monkeypatch):
@@ -642,6 +670,381 @@ def test_expand_errors():
         ))
 
 
+def test_create_snapshot(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(MOUNT_MULTI,),
+    )))
+    dataset = expected_dataset(name='source')
+    name = dataset_from_req_name('snap-1')
+
+    result = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+
+    assert result.snapshot_id == snapshot_id('default', dataset, name)
+    assert result.source_volume_id == source.volume_id
+    assert result.size_bytes == GIB
+    assert result.creation_time == backend.snapshot.creation_time
+    assert result.ready_to_use is True
+    assert backend.snapshot.created == [(dataset, name)]
+    assert (dataset, name) in backend.snapshot.snapshots
+
+
+def test_create_snapshot_preserves_volume_prefix(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, _ = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source',
+        capabilities=(MOUNT_MULTI,),
+        parameters={NAS_SELECTOR: 'remote-nas'},
+    )))
+    dataset = expected_dataset(name='source')
+    name = dataset_from_req_name('snap-1')
+
+    result = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+
+    assert result.snapshot_id == snapshot_id(
+        'remote-nas', dataset, name,
+    )
+    assert result.source_volume_id == source.volume_id
+
+
+def test_create_snapshot_is_idempotent(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(MOUNT_MULTI,),
+    )))
+
+    first = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+    second = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+
+    assert first == second
+    assert len(backend.snapshot.created) == 1
+
+
+def test_create_snapshot_errors():
+    controller, _ = build_controller()
+
+    with pytest.raises(InvalidArgument, match='No SourceVolumeId'):
+        run(controller.create_snapshot(create_snapshot_request('', 'snap-1')))
+
+    with pytest.raises(InvalidArgument, match='No name'):
+        run(controller.create_snapshot(create_snapshot_request(
+            'default:tank/csi/x', '',
+        )))
+
+    with pytest.raises(NotFound, match='Volume does not exist'):
+        run(controller.create_snapshot(create_snapshot_request(
+            'default:tank/csi/missing', 'snap-1',
+        )))
+
+    with pytest.raises(UnsafeVolumeID):
+        run(controller.create_snapshot(create_snapshot_request(
+            'default:tank/other/x', 'snap-1',
+        )))
+
+
+def test_delete_snapshot(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(MOUNT_MULTI,),
+    )))
+    snapshot = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+
+    run(controller.delete_snapshot(DeleteSnapshotRequest(
+        snapshot_id=snapshot.snapshot_id,
+    )))
+
+    dataset = expected_dataset(name='source')
+    name = dataset_from_req_name('snap-1')
+    assert backend.snapshot.deleted == [(dataset, name)]
+    assert (dataset, name) not in backend.snapshot.snapshots
+    run(controller.delete_snapshot(DeleteSnapshotRequest(
+        snapshot_id=snapshot.snapshot_id,
+    )))
+
+
+def test_delete_snapshot_malformed_and_manual_are_ignored():
+    controller, backend = build_controller()
+    dataset = expected_dataset(name='source')
+
+    seed_snapshot(backend, dataset, 'manual')
+    run(controller.delete_snapshot(DeleteSnapshotRequest(
+        snapshot_id='broken',
+    )))
+    run(controller.delete_snapshot(DeleteSnapshotRequest(
+        snapshot_id=f'default:{dataset}@manual',
+    )))
+
+    assert backend.snapshot.deleted == []
+    assert (dataset, 'manual') in backend.snapshot.snapshots
+
+
+def test_delete_snapshot_unsafe_is_rejected():
+    controller, backend = build_controller()
+    name = dataset_from_req_name('snap-1')
+
+    with pytest.raises(UnsafeVolumeID):
+        run(controller.delete_snapshot(DeleteSnapshotRequest(
+            snapshot_id=snapshot_id('default', 'tank/other/x', name),
+        )))
+
+    assert backend.snapshot.deleted == []
+
+
+def test_delete_snapshot_with_dependent_clone(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(MOUNT_MULTI,),
+    )))
+    snapshot = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+    backend.snapshot.delete_error = FailedPrecondition(
+        'snapshot has dependent clones',
+    )
+
+    with pytest.raises(FailedPrecondition, match='dependent clones'):
+        run(controller.delete_snapshot(DeleteSnapshotRequest(
+            snapshot_id=snapshot.snapshot_id,
+        )))
+
+
+def test_create_volume_from_snapshot(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(BLOCK,),
+    )))
+    snapshot = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+    target_dataset = expected_dataset(name='restored')
+
+    result = run(controller.create_volume(create_request(
+        name='restored',
+        capabilities=(BLOCK,),
+        capacity=2 * GIB,
+        volume_content_source=VolumeContentSource(
+            kind='snapshot', id=snapshot.snapshot_id,
+        ),
+    )))
+
+    assert result.volume_id == f'default:{target_dataset}'
+    assert result.capacity_bytes == 2 * GIB
+    source_dataset = expected_dataset(name='source')
+    assert backend.snapshot.cloned == [(
+        source_dataset, dataset_from_req_name('snap-1'), target_dataset,
+    )]
+    info = backend.dataset.datasets[target_dataset]
+    assert info.type == 'VOLUME'
+    assert info.comments == 'restored'
+    assert info.volsize == 2 * GIB
+    assert info.origin == f'{source_dataset}@{dataset_from_req_name("snap-1")}'
+    assert dataset_from_req_name('restored') in backend.iscsi.extents
+
+    again = run(controller.create_volume(create_request(
+        name='restored',
+        capabilities=(BLOCK,),
+        capacity=2 * GIB,
+        volume_content_source=VolumeContentSource(
+            kind='snapshot', id=snapshot.snapshot_id,
+        ),
+    )))
+    assert again.volume_id == result.volume_id
+    assert len(backend.snapshot.cloned) == 1
+
+
+def test_create_filesystem_volume_from_snapshot(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(MOUNT_MULTI,),
+    )))
+    snapshot = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+    target_dataset = expected_dataset(name='restored')
+
+    result = run(controller.create_volume(create_request(
+        name='restored',
+        capabilities=(MOUNT_MULTI,),
+        volume_content_source=VolumeContentSource(
+            kind='snapshot', id=snapshot.snapshot_id,
+        ),
+    )))
+
+    assert result.volume_id == f'default:{target_dataset}'
+    info = backend.dataset.datasets[target_dataset]
+    assert info.type == 'FILESYSTEM'
+    assert info.comments == 'restored'
+    assert info.refquota == GIB
+    assert info.origin == (
+        f'{expected_dataset(name="source")}@'
+        f'{dataset_from_req_name("snap-1")}'
+    )
+    assert [share.comment for share in backend.nfs.shares] == [
+        'source', 'restored',
+    ]
+
+
+def test_create_volume_from_manual_snapshot_is_rejected(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(MOUNT_MULTI,),
+    )))
+    dataset = expected_dataset(name='source')
+    seed_snapshot(backend, dataset, 'manual')
+
+    with pytest.raises(InvalidArgument, match='not managed'):
+        run(controller.create_volume(create_request(
+            name='restored',
+            capabilities=(MOUNT_MULTI,),
+            volume_content_source=VolumeContentSource(
+                kind='snapshot',
+                id=f'default:{dataset}@manual',
+            ),
+        )))
+
+    assert backend.snapshot.cloned == []
+
+
+def test_create_volume_from_snapshot_without_capacity(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, _ = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(MOUNT_MULTI,),
+    )))
+    snapshot = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+
+    result = run(controller.create_volume(create_request(
+        name='restored',
+        capabilities=(MOUNT_MULTI,),
+        capacity=None,
+        volume_content_source=VolumeContentSource(
+            kind='snapshot', id=snapshot.snapshot_id,
+        ),
+    )))
+
+    assert result.capacity_bytes == GIB
+
+
+def test_create_volume_from_snapshot_rejects_small_capacity(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(MOUNT_MULTI,),
+    )))
+    snapshot = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+
+    with pytest.raises(OutOfRange):
+        run(controller.create_volume(create_request(
+            name='restored',
+            capabilities=(MOUNT_MULTI,),
+            capacity=GIB // 2,
+            volume_content_source=VolumeContentSource(
+                kind='snapshot', id=snapshot.snapshot_id,
+            ),
+        )))
+
+    assert backend.snapshot.cloned == []
+
+
+def test_create_volume_from_volume_source_is_rejected():
+    controller, backend = build_controller()
+
+    with pytest.raises(InvalidArgument, match='another volume'):
+        run(controller.create_volume(create_request(
+            volume_content_source=VolumeContentSource(
+                kind='volume', id='default:tank/csi/x',
+            ),
+        )))
+
+    assert backend.dataset.created == []
+
+
+def test_create_volume_from_snapshot_requires_same_pool(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    from middlewared.csi.config import parse_config
+    config = parse_config({
+        'schemaVersion': 1,
+        'configuration': {
+            'nfs': {'server': 'nas.example.com'},
+            'configurations': {
+                'default': {
+                    'dataset': 'tank/csi',
+                    'deletePolicy': 'delete',
+                },
+                'other': {
+                    'dataset': 'otherpool/csi',
+                    'deletePolicy': 'delete',
+                },
+            },
+        },
+    })
+    controller, _ = build_controller(config=config)
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(MOUNT_MULTI,),
+    )))
+    snapshot = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+
+    with pytest.raises(InvalidArgument, match='same pool'):
+        run(controller.create_volume(create_request(
+            name='restored',
+            capabilities=(MOUNT_MULTI,),
+            parameters={CONFIG_SELECTOR: 'other'},
+            volume_content_source=VolumeContentSource(
+                kind='snapshot', id=snapshot.snapshot_id,
+            ),
+        )))
+
+
+def test_delete_source_volume_with_dependent_clone(monkeypatch):
+    monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
+    controller, backend = build_controller()
+    source = run(controller.create_volume(create_request(
+        name='source', capabilities=(MOUNT_MULTI,),
+    )))
+    snapshot = run(controller.create_snapshot(create_snapshot_request(
+        source.volume_id, 'snap-1',
+    )))
+    run(controller.create_volume(create_request(
+        name='restored',
+        capabilities=(MOUNT_MULTI,),
+        volume_content_source=VolumeContentSource(
+            kind='snapshot', id=snapshot.snapshot_id,
+        ),
+    )))
+    backend.dataset.delete_error = FailedPrecondition(
+        'dataset has dependent clones',
+    )
+
+    with pytest.raises(FailedPrecondition, match='dependent clones'):
+        run(controller.delete_volume(DeleteVolumeRequest(
+            volume_id=source.volume_id,
+        )))
+
+
 def test_controller_capabilities():
     controller, _ = build_controller()
-    assert controller.controller_capabilities() == (1, 9, 13)
+    assert controller.controller_capabilities() == (1, 5, 9, 13)

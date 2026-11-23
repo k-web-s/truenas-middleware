@@ -7,7 +7,7 @@ service instances directly and never route calls through middleware.call().
 import asyncio
 import logging
 
-from ..errors import Unavailable
+from ..errors import FailedPrecondition, Unavailable
 from ..model import DatasetInfo
 
 
@@ -28,6 +28,23 @@ def _parsed(prop):
     return None
 
 
+def _string(prop):
+    if prop is None:
+        return None
+    if isinstance(prop, dict):
+        for key in ('value', 'rawvalue', 'parsed'):
+            value = prop.get(key)
+            if value is not None and not isinstance(value, dict):
+                return str(value)
+        return None
+    value = str(prop)
+    return value if value not in ('', '-') else None
+
+
+def _is_dependent_clone_error(error):
+    return 'dependent clone' in str(error).lower()
+
+
 class DatasetBackend:
     async def get(self, dataset):
         from middlewared.plugins.pool import PoolDatasetService
@@ -39,7 +56,11 @@ class DatasetBackend:
                 [['id', '=', dataset]],
                 {
                     'get': True,
-                    'extra': {'properties': ['comments', 'volsize', 'refquota']},
+                    'extra': {
+                        'properties': [
+                            'comments', 'volsize', 'refquota', 'origin', 'used',
+                        ],
+                    },
                 },
             )
         except MatchNotFound:
@@ -59,6 +80,8 @@ class DatasetBackend:
             comments=comments,
             volsize=_parsed(data.get('volsize')),
             refquota=_parsed(data.get('refquota')),
+            origin=_string(data.get('origin')),
+            used=_parsed(data.get('used')),
         )
 
     async def create(self, *, name, kind, comments, volsize=None, sparse=None,
@@ -109,4 +132,8 @@ class DatasetBackend:
                 {'recursive': bool(recursive), 'force': False},
             )
         except Exception as error:
+            if _is_dependent_clone_error(error):
+                raise FailedPrecondition(
+                    f'dataset {dataset!r} has dependent clones'
+                )
             raise Unavailable(f'failed deleting dataset {dataset!r}: {error}')

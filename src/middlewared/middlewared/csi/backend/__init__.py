@@ -3,6 +3,7 @@
 from .dataset import DatasetBackend
 from .iscsi import ISCSIBackend
 from .nfs import NFSBackend
+from .snapshot import SnapshotBackend
 
 
 class Backend:
@@ -10,3 +11,4 @@ class Backend:
         self.dataset = DatasetBackend()
         self.nfs = NFSBackend()
         self.iscsi = ISCSIBackend()
+        self.snapshot = SnapshotBackend()

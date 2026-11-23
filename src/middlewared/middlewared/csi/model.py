@@ -52,11 +52,18 @@ class VolumeCapability:
 
 
 @dataclass(frozen=True)
+class VolumeContentSource:
+    kind: str
+    id: str
+
+
+@dataclass(frozen=True)
 class CreateVolumeRequest:
     name: str
     capacity_range: Optional[CapacityRange]
     volume_capabilities: tuple
     parameters: dict
+    volume_content_source: Optional[VolumeContentSource] = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +83,26 @@ class ValidateVolumeCapabilitiesRequest:
 class ControllerExpandVolumeRequest:
     volume_id: str
     capacity_range: Optional[CapacityRange]
+
+
+@dataclass(frozen=True)
+class CreateSnapshotRequest:
+    source_volume_id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class DeleteSnapshotRequest:
+    snapshot_id: str
+
+
+@dataclass(frozen=True)
+class SnapshotResult:
+    size_bytes: int
+    snapshot_id: str
+    source_volume_id: str
+    creation_time: int
+    ready_to_use: bool = True
 
 
 @dataclass(frozen=True)
@@ -182,6 +209,17 @@ class DatasetInfo:
     comments: str = ''
     volsize: Optional[int] = None
     refquota: Optional[int] = None
+    origin: Optional[str] = None
+    used: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class SnapshotInfo:
+    id: str
+    dataset: str
+    name: str
+    creation: int = 0
+    referenced: int = 0
 
 
 @dataclass(frozen=True)

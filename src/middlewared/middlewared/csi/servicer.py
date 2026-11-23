@@ -3,15 +3,19 @@
 import logging
 
 import grpc
+from google.protobuf.timestamp_pb2 import Timestamp
 
 from .errors import CSIError
 from .model import (
     CapacityRange,
     ControllerExpandVolumeRequest,
+    CreateSnapshotRequest,
     CreateVolumeRequest,
+    DeleteSnapshotRequest,
     DeleteVolumeRequest,
     ValidateVolumeCapabilitiesRequest,
     VolumeCapability,
+    VolumeContentSource,
 )
 from .proto import csi_pb2, csi_pb2_grpc
 
@@ -48,6 +52,35 @@ def _capability(message):
             message.access_mode.mode
             if message.HasField('access_mode') else 0
         ),
+    )
+
+
+def _content_source(message):
+    if not message.HasField('volume_content_source'):
+        return None
+
+    source = message.volume_content_source
+    kind = source.WhichOneof('type')
+    if kind == 'snapshot':
+        return VolumeContentSource(
+            kind='snapshot',
+            id=source.snapshot.snapshot_id,
+        )
+    if kind == 'volume':
+        return VolumeContentSource(
+            kind='volume',
+            id=source.volume.volume_id,
+        )
+    return VolumeContentSource(kind='', id='')
+
+
+def _snapshot_message(result):
+    return csi_pb2.Snapshot(
+        size_bytes=result.size_bytes,
+        snapshot_id=result.snapshot_id,
+        source_volume_id=result.source_volume_id,
+        creation_time=Timestamp(seconds=result.creation_time),
+        ready_to_use=result.ready_to_use,
     )
 
 
@@ -118,6 +151,7 @@ class CSIServicer(
                     for capability in request.volume_capabilities
                 ),
                 parameters=dict(request.parameters),
+                volume_content_source=_content_source(request),
             ),
         )
         return csi_pb2.CreateVolumeResponse(
@@ -186,3 +220,27 @@ class CSIServicer(
         return csi_pb2.ControllerGetCapabilitiesResponse(
             capabilities=capabilities,
         )
+
+    # ------------------------------------------------------------------
+    # Snapshots
+
+    async def CreateSnapshot(self, request, context):
+        result = await self._run(
+            self.controller.create_snapshot,
+            context,
+            CreateSnapshotRequest(
+                source_volume_id=request.source_volume_id,
+                name=request.name,
+            ),
+        )
+        return csi_pb2.CreateSnapshotResponse(
+            snapshot=_snapshot_message(result),
+        )
+
+    async def DeleteSnapshot(self, request, context):
+        await self._run(
+            self.controller.delete_snapshot,
+            context,
+            DeleteSnapshotRequest(snapshot_id=request.snapshot_id),
+        )
+        return csi_pb2.DeleteSnapshotResponse()
