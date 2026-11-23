@@ -21,16 +21,18 @@
  CONFLICTS_INSTALL?=	python314t
 --- pkg-plist
 +++ pkg-plist
-@@ -86,12 +86,12 @@ bin/python%%PYTHON_BASEVER%%-config
+@@ -86,13 +86,13 @@ bin/python%%PYTHON_BASEVER%%-config
  %%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/frameobject.h
  %%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/genericaliasobject.h
  %%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/import.h
+-%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc-stats.h
 -%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc.h
 -%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc/atomic.h
 -%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc/internal.h
 -%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc/prim.h
 -%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc/track.h
 -%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc/types.h
++%%MIMALLOC%%%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc-stats.h
 +%%MIMALLOC%%%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc.h
 +%%MIMALLOC%%%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc/atomic.h
 +%%MIMALLOC%%%%PYTHON_BASEINCLUDEDIR%%%%THREAD%%%%ABI%%/internal/mimalloc/mimalloc/internal.h
