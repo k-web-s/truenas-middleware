@@ -46,13 +46,13 @@ class FakeController:
         self.error = None
         self.result = VolumeResult(
             capacity_bytes=1024,
-            volume_id='default:tank/csi/x',
+            volume_id='tank/csi/x',
             volume_context={'b64': 'encoded'},
         )
         self.snapshot_result = SnapshotResult(
             size_bytes=1024,
-            snapshot_id='default:tank/csi/x@snapshot',
-            source_volume_id='default:tank/csi/x',
+            snapshot_id='tank/csi/x@snapshot',
+            source_volume_id='tank/csi/x',
             creation_time=1700000000,
         )
 
@@ -145,7 +145,7 @@ def test_create_volume_translation():
     ))
 
     assert response.volume.capacity_bytes == 1024
-    assert response.volume.volume_id == 'default:tank/csi/x'
+    assert response.volume.volume_id == 'tank/csi/x'
     assert response.volume.volume_context == {'b64': 'encoded'}
 
     request = controller.request
@@ -171,7 +171,7 @@ def test_create_volume_content_source_translation():
             volume_capabilities=[mount_capability()],
             volume_content_source=csi_pb2.VolumeContentSource(
                 snapshot=csi_pb2.VolumeContentSource.SnapshotSource(
-                    snapshot_id='default:tank/csi/x@snap',
+                    snapshot_id='tank/csi/x@snap',
                 ),
             ),
         ),
@@ -180,7 +180,7 @@ def test_create_volume_content_source_translation():
 
     source = controller.request.volume_content_source
     assert source.kind == 'snapshot'
-    assert source.id == 'default:tank/csi/x@snap'
+    assert source.id == 'tank/csi/x@snap'
 
     asyncio.run(servicer.CreateVolume(
         csi_pb2.CreateVolumeRequest(
@@ -188,7 +188,7 @@ def test_create_volume_content_source_translation():
             volume_capabilities=[mount_capability()],
             volume_content_source=csi_pb2.VolumeContentSource(
                 volume=csi_pb2.VolumeContentSource.VolumeSource(
-                    volume_id='default:tank/csi/x',
+                    volume_id='tank/csi/x',
                 ),
             ),
         ),
@@ -197,7 +197,7 @@ def test_create_volume_content_source_translation():
 
     source = controller.request.volume_content_source
     assert source.kind == 'volume'
-    assert source.id == 'default:tank/csi/x'
+    assert source.id == 'tank/csi/x'
 
 
 def test_create_volume_without_capacity_range():
@@ -245,7 +245,7 @@ def test_validate_volume_capabilities_response():
 
     response = asyncio.run(servicer.ValidateVolumeCapabilities(
         csi_pb2.ValidateVolumeCapabilitiesRequest(
-            volume_id='default:tank/csi/x',
+            volume_id='tank/csi/x',
             volume_capabilities=[capability],
             volume_context={'k': 'v'},
             parameters={'p': 'q'},
@@ -264,7 +264,7 @@ def test_expand_volume_response():
 
     response = asyncio.run(servicer.ControllerExpandVolume(
         csi_pb2.ControllerExpandVolumeRequest(
-            volume_id='default:tank/csi/x',
+            volume_id='tank/csi/x',
             capacity_range=csi_pb2.CapacityRange(
                 required_bytes=1, limit_bytes=2,
             ),
@@ -294,17 +294,17 @@ def test_create_snapshot_translation():
 
     response = asyncio.run(servicer.CreateSnapshot(
         csi_pb2.CreateSnapshotRequest(
-            source_volume_id='default:tank/csi/x',
+            source_volume_id='tank/csi/x',
             name='snap-1',
         ),
         FakeContext(),
     ))
 
-    assert controller.request.source_volume_id == 'default:tank/csi/x'
+    assert controller.request.source_volume_id == 'tank/csi/x'
     assert controller.request.name == 'snap-1'
     assert response.snapshot.size_bytes == 1024
-    assert response.snapshot.snapshot_id == 'default:tank/csi/x@snapshot'
-    assert response.snapshot.source_volume_id == 'default:tank/csi/x'
+    assert response.snapshot.snapshot_id == 'tank/csi/x@snapshot'
+    assert response.snapshot.source_volume_id == 'tank/csi/x'
     assert response.snapshot.creation_time.seconds == 1700000000
     assert response.snapshot.ready_to_use is True
 
@@ -315,12 +315,12 @@ def test_delete_snapshot_translation():
 
     response = asyncio.run(servicer.DeleteSnapshot(
         csi_pb2.DeleteSnapshotRequest(
-            snapshot_id='default:tank/csi/x@snapshot',
+            snapshot_id='tank/csi/x@snapshot',
         ),
         FakeContext(),
     ))
 
-    assert controller.request.snapshot_id == 'default:tank/csi/x@snapshot'
+    assert controller.request.snapshot_id == 'tank/csi/x@snapshot'
     assert isinstance(response, csi_pb2.DeleteSnapshotResponse)
 
 
@@ -331,7 +331,7 @@ def test_get_snapshot_is_not_implemented():
     with pytest.raises(NotImplementedError):
         servicer.GetSnapshot(
             csi_pb2.GetSnapshotRequest(
-                snapshot_id='default:tank/csi/x@snapshot',
+                snapshot_id='tank/csi/x@snapshot',
             ),
             context,
         )
@@ -387,7 +387,7 @@ def _grpc_roundtrip():
                         volume_capabilities=[mount_capability()],
                     ),
                 )
-                assert created.volume.volume_id.startswith('default:tank/csi/')
+                assert created.volume.volume_id.startswith('tank/csi/')
 
                 snapshot = await controller_stub.CreateSnapshot(
                     csi_pb2.CreateSnapshotRequest(
@@ -425,7 +425,7 @@ def _grpc_roundtrip():
                 with pytest.raises(grpc.aio.AioRpcError) as excinfo:
                     await controller_stub.DeleteVolume(
                         csi_pb2.DeleteVolumeRequest(
-                            volume_id='default:tank/other/x',
+                            volume_id='tank/other/x',
                         ),
                     )
                 assert excinfo.value.code() == grpc.StatusCode.INVALID_ARGUMENT

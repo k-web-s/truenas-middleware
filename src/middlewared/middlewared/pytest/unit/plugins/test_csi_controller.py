@@ -22,7 +22,6 @@ from middlewared.csi.ids import (
 from middlewared.csi.locks import VolumeLocks
 from middlewared.csi.model import (
     CONFIG_SELECTOR,
-    NAS_SELECTOR,
     AccessMode,
     CapacityRange,
     ControllerExpandVolumeRequest,
@@ -115,7 +114,7 @@ def test_create_filesystem_volume(monkeypatch):
     )))
 
     dataset = expected_dataset()
-    assert result.volume_id == f'default:{dataset}'
+    assert result.volume_id == dataset
     assert result.capacity_bytes == GIB
     assert backend.dataset.datasets[dataset].type == 'FILESYSTEM'
     assert backend.dataset.datasets[dataset].comments == 'pvc-1'
@@ -290,30 +289,19 @@ def test_create_volume_unknown_configuration():
         )))
 
 
-def test_create_volume_nas_selector_sets_volume_id_prefix(monkeypatch):
+def test_create_volume_nas_selector_is_ignored(monkeypatch):
     monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
     controller, backend = build_controller()
 
     result = run(controller.create_volume(create_request(
         capabilities=(MOUNT_MULTI,),
-        parameters={NAS_SELECTOR: 'remote-nas'},
+        parameters={'truenas-csi.dravanet.net/nas': 'remote:nas'},
     )))
 
     dataset = expected_dataset()
-    assert result.volume_id == f'remote-nas:{dataset}'
+    assert result.volume_id == dataset
     assert backend.dataset.datasets[dataset].type == 'FILESYSTEM'
     assert backend.nfs.shares[0].comment == 'pvc-1'
-
-
-def test_create_volume_nas_selector_with_colon_is_rejected():
-    controller, backend = build_controller()
-
-    with pytest.raises(InvalidArgument, match='NAS selector'):
-        run(controller.create_volume(create_request(
-            parameters={NAS_SELECTOR: 'bad:name'},
-        )))
-
-    assert backend.dataset.created == []
 
 
 def test_create_block_without_iscsi_configuration():
@@ -351,7 +339,7 @@ def test_delete_filesystem_volume(monkeypatch):
 
     run(controller.create_volume(create_request(capabilities=(MOUNT_MULTI,))))
     run(controller.delete_volume(DeleteVolumeRequest(
-        volume_id=f'default:{dataset}',
+        volume_id=dataset,
     )))
 
     assert dataset not in backend.dataset.datasets
@@ -365,7 +353,7 @@ def test_delete_block_volume():
     run(controller.create_volume(create_request(capabilities=(BLOCK,))))
 
     run(controller.delete_volume(DeleteVolumeRequest(
-        volume_id=f'default:{dataset}',
+        volume_id=dataset,
     )))
 
     assert dataset not in backend.dataset.datasets
@@ -389,7 +377,7 @@ def test_delete_retain_policy(monkeypatch):
     )))
 
     run(controller.delete_volume(DeleteVolumeRequest(
-        volume_id=f'default:{dataset}',
+        volume_id=dataset,
     )))
 
     assert dataset in backend.dataset.datasets
@@ -409,10 +397,10 @@ def test_delete_retain_policy_does_not_duplicate_marker(monkeypatch):
         parameters={CONFIG_SELECTOR: 'retained'},
     )))
     run(controller.delete_volume(DeleteVolumeRequest(
-        volume_id=f'default:{dataset}',
+        volume_id=dataset,
     )))
     run(controller.delete_volume(DeleteVolumeRequest(
-        volume_id=f'default:{dataset}',
+        volume_id=dataset,
     )))
 
     assert backend.dataset.datasets[dataset].comments.count('RETAINED') == 1
@@ -421,42 +409,45 @@ def test_delete_retain_policy_does_not_duplicate_marker(monkeypatch):
 def test_delete_malformed_or_unknown_is_idempotent():
     controller, backend = build_controller()
 
-    run(controller.delete_volume(DeleteVolumeRequest(volume_id='no-colon')))
-    run(controller.delete_volume(DeleteVolumeRequest(volume_id='other:tank/csi/x')))
     run(controller.delete_volume(DeleteVolumeRequest(
-        volume_id=f'default:{"tank/csi/missing"}',
+        volume_id='tank/csi/x@snap',
+    )))
+    run(controller.delete_volume(DeleteVolumeRequest(
+        volume_id='tank/csi/missing',
     )))
 
     assert backend.dataset.deleted == []
 
 
-def test_foreign_volume_id_prefix_is_ignored(monkeypatch):
+def test_prefixed_volume_id_is_rejected(monkeypatch):
     monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
     controller, backend = build_controller()
     dataset = expected_dataset()
     run(controller.create_volume(create_request(capabilities=(MOUNT_MULTI,))))
     foreign = f'old-nas-name:{dataset}'
 
-    result = run(controller.validate_volume_capabilities(
-        ValidateVolumeCapabilitiesRequest(
-            volume_id=foreign,
-            volume_capabilities=(MOUNT_MULTI,),
-            volume_context={},
-            parameters={},
-        ),
-    ))
-    assert result.confirmed is True
+    with pytest.raises(UnsafeVolumeID):
+        run(controller.validate_volume_capabilities(
+            ValidateVolumeCapabilitiesRequest(
+                volume_id=foreign,
+                volume_capabilities=(MOUNT_MULTI,),
+                volume_context={},
+                parameters={},
+            ),
+        ))
 
-    result = run(controller.controller_expand_volume(
-        ControllerExpandVolumeRequest(
-            volume_id=foreign,
-            capacity_range=CapacityRange(2 * GIB, 2 * GIB),
-        ),
-    ))
-    assert result.capacity_bytes == 2 * GIB
+    with pytest.raises(UnsafeVolumeID):
+        run(controller.controller_expand_volume(
+            ControllerExpandVolumeRequest(
+                volume_id=foreign,
+                capacity_range=CapacityRange(2 * GIB, 2 * GIB),
+            ),
+        ))
 
-    run(controller.delete_volume(DeleteVolumeRequest(volume_id=foreign)))
-    assert dataset not in backend.dataset.datasets
+    with pytest.raises(UnsafeVolumeID):
+        run(controller.delete_volume(DeleteVolumeRequest(volume_id=foreign)))
+
+    assert dataset in backend.dataset.datasets
 
 
 def test_delete_unsafe_volume_id():
@@ -464,11 +455,11 @@ def test_delete_unsafe_volume_id():
 
     with pytest.raises(UnsafeVolumeID):
         run(controller.delete_volume(DeleteVolumeRequest(
-            volume_id='default:tank/other/abc',
+            volume_id='tank/other/abc',
         )))
     with pytest.raises(UnsafeVolumeID):
         run(controller.delete_volume(DeleteVolumeRequest(
-            volume_id='default:tank/csi',
+            volume_id='tank/csi',
         )))
 
     assert backend.dataset.deleted == []
@@ -483,7 +474,7 @@ def test_validate_volume_capabilities(monkeypatch):
 
     result = run(controller.validate_volume_capabilities(
         ValidateVolumeCapabilitiesRequest(
-            volume_id=f'default:{dataset}',
+            volume_id=dataset,
             volume_capabilities=(MOUNT_SINGLE,),
             volume_context={'k': 'v'},
             parameters={'p': 'q'},
@@ -496,7 +487,7 @@ def test_validate_volume_capabilities(monkeypatch):
 
     result = run(controller.validate_volume_capabilities(
         ValidateVolumeCapabilitiesRequest(
-            volume_id=f'default:{dataset}',
+            volume_id=dataset,
             volume_capabilities=(MOUNT_MULTI,),
             volume_context={},
             parameters={},
@@ -506,7 +497,7 @@ def test_validate_volume_capabilities(monkeypatch):
 
     result = run(controller.validate_volume_capabilities(
         ValidateVolumeCapabilitiesRequest(
-            volume_id=f'default:{dataset}',
+            volume_id=dataset,
             volume_capabilities=(BLOCK,),
             volume_context={},
             parameters={},
@@ -522,7 +513,7 @@ def test_validate_block_volume_with_mount_capability():
 
     result = run(controller.validate_volume_capabilities(
         ValidateVolumeCapabilitiesRequest(
-            volume_id=f'default:{dataset}',
+            volume_id=dataset,
             volume_capabilities=(BLOCK,),
             volume_context={},
             parameters={},
@@ -532,7 +523,7 @@ def test_validate_block_volume_with_mount_capability():
 
     result = run(controller.validate_volume_capabilities(
         ValidateVolumeCapabilitiesRequest(
-            volume_id=f'default:{dataset}',
+            volume_id=dataset,
             volume_capabilities=(MOUNT_MULTI,),
             volume_context={},
             parameters={},
@@ -547,7 +538,7 @@ def test_validate_errors():
     with pytest.raises(InvalidArgument, match='No VolumeCapabilities'):
         run(controller.validate_volume_capabilities(
             ValidateVolumeCapabilitiesRequest(
-                volume_id='default:tank/csi/x',
+                volume_id='tank/csi/x',
                 volume_capabilities=(),
                 volume_context={},
                 parameters={},
@@ -557,7 +548,7 @@ def test_validate_errors():
     with pytest.raises(InvalidVolumeID):
         run(controller.validate_volume_capabilities(
             ValidateVolumeCapabilitiesRequest(
-                volume_id='broken',
+                volume_id='tank/csi/x@snap',
                 volume_capabilities=(MOUNT_SINGLE,),
                 volume_context={},
                 parameters={},
@@ -567,7 +558,7 @@ def test_validate_errors():
     with pytest.raises(UnsafeVolumeID):
         run(controller.validate_volume_capabilities(
             ValidateVolumeCapabilitiesRequest(
-                volume_id='default:tank/other/x',
+                volume_id='tank/other/x',
                 volume_capabilities=(MOUNT_SINGLE,),
                 volume_context={},
                 parameters={},
@@ -577,7 +568,7 @@ def test_validate_errors():
     with pytest.raises(NotFound, match='Volume does not exist'):
         run(controller.validate_volume_capabilities(
             ValidateVolumeCapabilitiesRequest(
-                volume_id='default:tank/csi/missing',
+                volume_id='tank/csi/missing',
                 volume_capabilities=(MOUNT_SINGLE,),
                 volume_context={},
                 parameters={},
@@ -592,7 +583,7 @@ def test_expand_block_volume():
 
     result = run(controller.controller_expand_volume(
         ControllerExpandVolumeRequest(
-            volume_id=f'default:{dataset}',
+            volume_id=dataset,
             capacity_range=CapacityRange(2 * GIB, 2 * GIB),
         ),
     ))
@@ -611,7 +602,7 @@ def test_expand_filesystem_volume(monkeypatch):
 
     result = run(controller.controller_expand_volume(
         ControllerExpandVolumeRequest(
-            volume_id=f'default:{dataset}',
+            volume_id=dataset,
             capacity_range=CapacityRange(2 * GIB, 2 * GIB),
         ),
     ))
@@ -634,7 +625,7 @@ def test_expand_sparse_filesystem_volume(monkeypatch):
 
     run(controller.controller_expand_volume(
         ControllerExpandVolumeRequest(
-            volume_id=f'default:{dataset}',
+            volume_id=dataset,
             capacity_range=CapacityRange(2 * GIB, 2 * GIB),
         ),
     ))
@@ -656,7 +647,7 @@ def test_expand_errors():
     with pytest.raises(InvalidArgument, match='No CapacityRange'):
         run(controller.controller_expand_volume(
             ControllerExpandVolumeRequest(
-                volume_id='default:tank/csi/x',
+                volume_id='tank/csi/x',
                 capacity_range=None,
             ),
         ))
@@ -664,7 +655,7 @@ def test_expand_errors():
     with pytest.raises(NotFound, match='Volume does not exist'):
         run(controller.controller_expand_volume(
             ControllerExpandVolumeRequest(
-                volume_id='default:tank/csi/missing',
+                volume_id='tank/csi/missing',
                 capacity_range=CapacityRange(GIB, GIB),
             ),
         ))
@@ -683,7 +674,7 @@ def test_create_snapshot(monkeypatch):
         source.volume_id, 'snap-1',
     )))
 
-    assert result.snapshot_id == snapshot_id('default', dataset, name)
+    assert result.snapshot_id == snapshot_id(dataset, name)
     assert result.source_volume_id == source.volume_id
     assert result.size_bytes == GIB
     assert result.creation_time == backend.snapshot.creation_time
@@ -692,13 +683,13 @@ def test_create_snapshot(monkeypatch):
     assert (dataset, name) in backend.snapshot.snapshots
 
 
-def test_create_snapshot_preserves_volume_prefix(monkeypatch):
+def test_create_snapshot_uses_plain_ids(monkeypatch):
     monkeypatch.setattr(controller_module, 'set_world_writable', lambda path: None)
     controller, _ = build_controller()
     source = run(controller.create_volume(create_request(
         name='source',
         capabilities=(MOUNT_MULTI,),
-        parameters={NAS_SELECTOR: 'remote-nas'},
+        parameters={'truenas-csi.dravanet.net/nas': 'remote-nas'},
     )))
     dataset = expected_dataset(name='source')
     name = dataset_from_req_name('snap-1')
@@ -707,10 +698,8 @@ def test_create_snapshot_preserves_volume_prefix(monkeypatch):
         source.volume_id, 'snap-1',
     )))
 
-    assert result.snapshot_id == snapshot_id(
-        'remote-nas', dataset, name,
-    )
-    assert result.source_volume_id == source.volume_id
+    assert result.snapshot_id == snapshot_id(dataset, name)
+    assert result.source_volume_id == source.volume_id == dataset
 
 
 def test_create_snapshot_is_idempotent(monkeypatch):
@@ -739,17 +728,17 @@ def test_create_snapshot_errors():
 
     with pytest.raises(InvalidArgument, match='No name'):
         run(controller.create_snapshot(create_snapshot_request(
-            'default:tank/csi/x', '',
+            'tank/csi/x', '',
         )))
 
     with pytest.raises(NotFound, match='Volume does not exist'):
         run(controller.create_snapshot(create_snapshot_request(
-            'default:tank/csi/missing', 'snap-1',
+            'tank/csi/missing', 'snap-1',
         )))
 
     with pytest.raises(UnsafeVolumeID):
         run(controller.create_snapshot(create_snapshot_request(
-            'default:tank/other/x', 'snap-1',
+            'tank/other/x', 'snap-1',
         )))
 
 
@@ -785,7 +774,7 @@ def test_delete_snapshot_malformed_and_manual_are_ignored():
         snapshot_id='broken',
     )))
     run(controller.delete_snapshot(DeleteSnapshotRequest(
-        snapshot_id=f'default:{dataset}@manual',
+        snapshot_id=f'{dataset}@manual',
     )))
 
     assert backend.snapshot.deleted == []
@@ -798,7 +787,7 @@ def test_delete_snapshot_unsafe_is_rejected():
 
     with pytest.raises(UnsafeVolumeID):
         run(controller.delete_snapshot(DeleteSnapshotRequest(
-            snapshot_id=snapshot_id('default', 'tank/other/x', name),
+            snapshot_id=snapshot_id('tank/other/x', name),
         )))
 
     assert backend.snapshot.deleted == []
@@ -843,7 +832,7 @@ def test_create_volume_from_snapshot(monkeypatch):
         ),
     )))
 
-    assert result.volume_id == f'default:{target_dataset}'
+    assert result.volume_id == target_dataset
     assert result.capacity_bytes == 2 * GIB
     source_dataset = expected_dataset(name='source')
     assert backend.snapshot.cloned == [(
@@ -887,7 +876,7 @@ def test_create_filesystem_volume_from_snapshot(monkeypatch):
         ),
     )))
 
-    assert result.volume_id == f'default:{target_dataset}'
+    assert result.volume_id == target_dataset
     info = backend.dataset.datasets[target_dataset]
     assert info.type == 'FILESYSTEM'
     assert info.comments == 'restored'
@@ -916,7 +905,7 @@ def test_create_volume_from_manual_snapshot_is_rejected(monkeypatch):
             capabilities=(MOUNT_MULTI,),
             volume_content_source=VolumeContentSource(
                 kind='snapshot',
-                id=f'default:{dataset}@manual',
+                id=f'{dataset}@manual',
             ),
         )))
 
@@ -974,7 +963,7 @@ def test_create_volume_from_volume_source_is_rejected():
     with pytest.raises(InvalidArgument, match='another volume'):
         run(controller.create_volume(create_request(
             volume_content_source=VolumeContentSource(
-                kind='volume', id='default:tank/csi/x',
+                kind='volume', id='tank/csi/x',
             ),
         )))
 

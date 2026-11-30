@@ -9,8 +9,8 @@ UI ports to this socket.  The node half remains the Go DaemonSet.
 The port keeps the Go driver's on-disk layout:
 
 - driver name `truenas-csi.dravanet.net`
-- volume ids `<prefix>:<dataset>` (the prefix is a historical NAS label)
-- snapshot ids `<prefix>:<dataset>@<z-base-32(sha1(snapshot-name))>`
+- volume ids `<dataset>` (the Go controller adds its NAS routing prefix)
+- snapshot ids `<dataset>@<z-base-32(sha1(snapshot-name))>`
 - dataset names `<root>/<z-base-32(sha1(request-name))>`
 - base64 volume contexts under the `b64` key
 - the same StorageClass selector parameters
@@ -65,9 +65,10 @@ volume configuration.  A configuration may override either block.
 `retain`.
 
 The legacy `truenas-csi.dravanet.net/nas` StorageClass parameter is accepted
-for compatibility but no longer selects a NAS.  It is only used as the prefix
-of the volume ID created for a new volume (default: `default`).  The prefix of
-an incoming volume ID is ignored; the dataset part selects the configuration.
+but ignored here.  The Go controller uses it to select the proxy backend and
+adds that NAS name as the volume/snapshot id prefix.  This controller only
+sees the dataset part; the dataset selects the configuration.  A client that
+talks to this controller directly must therefore use plain dataset ids.
 
 ## Authentication
 
@@ -86,9 +87,10 @@ metadata to every controller call.
 
 The controller advertises `CREATE_DELETE_SNAPSHOT`.  `CreateSnapshot` takes
 a local ZFS snapshot of a volume and returns an id in the form
-`<prefix>:<dataset>@<snapshot-name>`.  The snapshot name is the same
-32-character SHA1/z-base-32 value used for datasets, so a CSI request name
-always maps to the same snapshot.
+`<dataset>@<snapshot-name>`.  The snapshot name is the same 32-character
+SHA1/z-base-32 value used for datasets, so a CSI request name always maps to
+the same snapshot.  The Go controller adds the NAS routing prefix to the
+client-visible id and strips it again before forwarding snapshot requests.
 
 `DeleteSnapshot` only deletes snapshots whose names have that generated
 format.  Malformed ids and missing snapshots are treated as already deleted,

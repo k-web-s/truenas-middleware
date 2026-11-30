@@ -1,8 +1,10 @@
 """CSI controller service.
 
 This is a port of ``../truenas-csi/pkg/controller``.  It keeps the same
-dataset naming, volume ids, volume contexts and iSCSI/NFS object layout so
-that existing persistent volumes stay usable with the Go node plugin.
+dataset naming, volume contexts and iSCSI/NFS object layout so that existing
+persistent volumes stay usable with the Go node plugin.  The Go controller
+owns the ``<nas>:`` routing prefix on volume and snapshot ids; this service
+only sees plain ZFS names.
 """
 
 import asyncio
@@ -32,16 +34,12 @@ from .ids import (
     snapshot_id as build_snapshot_id,
     split_snapshot_id,
     split_volume_id,
-    split_volume_id_prefix,
-    volume_id,
 )
 from .model import (
     CONFIG_SELECTOR,
     DEFAULT_CAPACITY,
     DEFAULT_CONFIGURATION,
-    DEFAULT_VOLUME_PREFIX,
     MULTI_NODE_ACCESS_MODES,
-    NAS_SELECTOR,
     CapacityRange,
     ExpandResult,
     SnapshotResult,
@@ -145,7 +143,7 @@ class Controller:
         return configuration, dataset
 
     def _resolve_snapshot_id(self, snapshot_id_value):
-        prefix, dataset, name = split_snapshot_id(snapshot_id_value)
+        dataset, name = split_snapshot_id(snapshot_id_value)
 
         configuration = self.config.configuration.configuration_for_dataset(
             dataset
@@ -158,7 +156,7 @@ class Controller:
                 'dataset roots'
             )
 
-        return prefix, dataset, name
+        return dataset, name
 
     async def _volume_info(self, volume_id_value):
         configuration, dataset = self._resolve_volume_id(volume_id_value)
@@ -176,13 +174,6 @@ class Controller:
         if not request.volume_capabilities:
             raise InvalidArgument('No VolumeCapabilities specified')
 
-        volume_prefix = (
-            request.parameters.get(NAS_SELECTOR) or DEFAULT_VOLUME_PREFIX
-        )
-        if ':' in volume_prefix:
-            raise InvalidArgument(
-                "NAS selector must not contain ':'"
-            )
         config_name = (
             request.parameters.get(CONFIG_SELECTOR) or DEFAULT_CONFIGURATION
         )
@@ -214,7 +205,6 @@ class Controller:
                 volume=volume,
                 filesystem=filesystem,
                 dataset=dataset,
-                volume_prefix=volume_prefix,
             )
 
         capacity_range = request.capacity_range or CapacityRange(
@@ -246,7 +236,7 @@ class Controller:
 
         return VolumeResult(
             capacity_bytes=capacity_bytes,
-            volume_id=volume_id(volume_prefix, dataset),
+            volume_id=dataset,
             volume_context={'b64': encode_volume_context(context)},
         )
 
@@ -302,15 +292,14 @@ class Controller:
                 )
 
     async def _create_volume_from_snapshot(self, *, request, configuration,
-                                           volume, filesystem, dataset,
-                                           volume_prefix):
+                                           volume, filesystem, dataset):
         source = request.volume_content_source
         if source.kind != 'snapshot':
             raise InvalidArgument(
                 'creating a volume from another volume is not supported'
             )
 
-        _, source_dataset, source_name = self._resolve_snapshot_id(source.id)
+        source_dataset, source_name = self._resolve_snapshot_id(source.id)
         if not is_managed_snapshot_name(source_name):
             raise InvalidArgument(
                 'source snapshot is not managed by this controller'
@@ -415,7 +404,7 @@ class Controller:
 
         return VolumeResult(
             capacity_bytes=capacity_bytes,
-            volume_id=volume_id(volume_prefix, dataset),
+            volume_id=dataset,
             volume_context={'b64': encode_volume_context(context)},
         )
 
@@ -677,13 +666,13 @@ class Controller:
     # ------------------------------------------------------------------
     # Snapshots
 
-    def _snapshot_result(self, prefix, info, snapshot):
+    def _snapshot_result(self, info, snapshot):
         return SnapshotResult(
             size_bytes=_snapshot_size(info, snapshot),
             snapshot_id=build_snapshot_id(
-                prefix, snapshot.dataset, snapshot.name,
+                snapshot.dataset, snapshot.name,
             ),
-            source_volume_id=volume_id(prefix, info.id),
+            source_volume_id=info.id,
             creation_time=snapshot.creation or int(time.time()),
             ready_to_use=True,
         )
@@ -694,7 +683,6 @@ class Controller:
         if not request.name:
             raise InvalidArgument('No name specified')
 
-        prefix = split_volume_id_prefix(request.source_volume_id)
         _, dataset = self._resolve_volume_id(request.source_volume_id)
         name = dataset_from_req_name(request.name)
 
@@ -714,14 +702,14 @@ class Controller:
                     if snapshot is None:
                         raise
 
-            return self._snapshot_result(prefix, info, snapshot)
+            return self._snapshot_result(info, snapshot)
 
     async def delete_snapshot(self, request):
         if not request.snapshot_id:
             return
 
         try:
-            _, dataset, name = split_snapshot_id(request.snapshot_id)
+            dataset, name = split_snapshot_id(request.snapshot_id)
         except InvalidSnapshotID:
             # CSI deletes are idempotent.  Malformed ids are already gone.
             return

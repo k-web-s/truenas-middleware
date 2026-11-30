@@ -17,7 +17,6 @@ from middlewared.csi.ids import (
     snapshot_id,
     split_snapshot_id,
     split_volume_id,
-    volume_id,
     zbase32_encode,
 )
 
@@ -42,15 +41,12 @@ def test_dataset_from_req_name(name, digest):
     assert dataset_from_req_name(name) == digest
 
 
-def test_volume_id_roundtrip():
-    assert split_volume_id(volume_id('default', 'tank/csi/abc')) == (
-        'tank/csi/abc'
-    )
-    assert split_volume_id('default:a:b') == 'a:b'
-    assert split_volume_id('another-nas:tank/csi/abc') == 'tank/csi/abc'
+def test_split_volume_id():
+    assert split_volume_id('tank/csi/abc') == 'tank/csi/abc'
+    assert split_volume_id('tank/csi/a:b') == 'tank/csi/a:b'
 
 
-@pytest.mark.parametrize('value', ['', 'no-colon', ':dataset', 'nas:'])
+@pytest.mark.parametrize('value', ['', 'tank/csi/x@snap'])
 def test_split_volume_id_invalid(value):
     error = InvalidArgument if value == '' else InvalidVolumeID
     with pytest.raises(error):
@@ -58,14 +54,12 @@ def test_split_volume_id_invalid(value):
 
 
 def test_snapshot_id_roundtrip():
-    value = snapshot_id('default', 'tank/csi/abc', 'a' * 32)
-    assert value == f'default:tank/csi/abc@{"a" * 32}'
-    assert split_snapshot_id(value) == (
-        'default', 'tank/csi/abc', 'a' * 32,
-    )
+    value = snapshot_id('tank/csi/abc', 'a' * 32)
+    assert value == f'tank/csi/abc@{"a" * 32}'
+    assert split_snapshot_id(value) == ('tank/csi/abc', 'a' * 32)
 
 
-@pytest.mark.parametrize('value', ['', 'no-colon', 'nas:', 'nas:tank/csi/x'])
+@pytest.mark.parametrize('value', ['', 'no-at', '@name', 'dataset@', 'a@b@c'])
 def test_split_snapshot_id_invalid(value):
     error = InvalidArgument if value == '' else InvalidSnapshotID
     with pytest.raises(error):

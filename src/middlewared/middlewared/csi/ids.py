@@ -1,7 +1,9 @@
 """Identifier, path and volume-context helpers.
 
-The dataset naming and volume id format are intentionally identical to the
-Go truenas-csi controller so that existing PersistentVolumes keep working.
+Dataset names are intentionally identical to the Go truenas-csi controller so
+that existing PersistentVolumes keep working.  Volume and snapshot ids are
+plain ZFS names here; the Go controller adds and strips the NAS routing
+prefix, so this controller never has to know about it.
 """
 
 import base64
@@ -42,57 +44,37 @@ def dataset_target_name(dataset: str) -> str:
     return dataset.rsplit('/', 1)[-1]
 
 
-def volume_id(prefix: str, dataset: str) -> str:
-    """Build the historical ``<prefix>:<dataset>`` volume id.
-
-    The prefix is kept for compatibility with existing volumes and with the
-    old multi-NAS id format.  It is not used to select a configuration.
-    """
-    return f'{prefix}:{dataset}'
-
-
 def split_volume_id(volume_id_value: str) -> str:
-    """Extract the dataset from a volume id.
+    """Return the dataset from a volume id.
 
-    The leading prefix is intentionally ignored: configurations are local and
-    volume ids created by the old multi-NAS driver may carry any NAS name.
+    The Go controller owns the ``<nas>:`` routing prefix.  This controller
+    only ever sees the dataset part.
     """
     if not volume_id_value:
         raise InvalidArgument('No VolumeId specified')
 
-    prefix, separator, dataset = volume_id_value.partition(':')
-    if not separator or not prefix or not dataset:
+    if '@' in volume_id_value:
         raise InvalidVolumeID(f'Invalid VolumeId received: {volume_id_value}')
 
-    return dataset
+    return volume_id_value
 
 
-def split_volume_id_prefix(volume_id_value: str) -> str:
-    prefix, separator, dataset = volume_id_value.partition(':')
-    if not separator or not prefix or not dataset:
-        raise InvalidVolumeID(f'Invalid VolumeId received: {volume_id_value}')
-    return prefix
-
-
-def snapshot_id(prefix: str, dataset: str, name: str) -> str:
-    return f'{volume_id(prefix, dataset)}@{name}'
+def snapshot_id(dataset: str, name: str) -> str:
+    return f'{dataset}@{name}'
 
 
 def split_snapshot_id(snapshot_id_value: str):
-    """Return ``(prefix, dataset, snapshot name)`` for a snapshot id."""
+    """Return ``(dataset, snapshot name)`` for a snapshot id."""
     if not snapshot_id_value:
         raise InvalidArgument('No SnapshotId specified')
 
-    prefix, separator, rest = snapshot_id_value.partition(':')
-    dataset, at, name = rest.rpartition('@')
-    if (
-        not separator or not prefix or not dataset or not at or not name
-    ):
+    dataset, at, name = snapshot_id_value.rpartition('@')
+    if not dataset or not at or not name or '@' in dataset:
         raise InvalidSnapshotID(
             f'Invalid SnapshotId received: {snapshot_id_value}'
         )
 
-    return prefix, dataset, name
+    return dataset, name
 
 
 def is_managed_snapshot_name(name: str) -> bool:

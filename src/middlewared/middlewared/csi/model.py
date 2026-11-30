@@ -8,10 +8,8 @@ from typing import Optional
 DRIVER_NAME = 'truenas-csi.dravanet.net'
 VENDOR_VERSION = '0.0.0'
 
-NAS_SELECTOR = 'truenas-csi.dravanet.net/nas'
 CONFIG_SELECTOR = 'truenas-csi.dravanet.net/config'
 
-DEFAULT_VOLUME_PREFIX = 'default'
 DEFAULT_CONFIGURATION = 'default'
 DEFAULT_CAPACITY = 1 << 30
 DEFAULT_LISTEN = 'unix:/var/run/middlewared-csi.sock'
